@@ -27,7 +27,7 @@ function getEncryptionKey() {
   const key = process.env.TOKEN_ENCRYPTION_KEY;
 
   if (!key || !/^[a-f0-9]{64}$/i.test(key)) {
-    throw new Error("TOKEN_ENCRYPTION_KEY must contain 64 hexadecimal characters");
+    throw new Error("Invalid TOKEN_ENCRYPTION_KEY");
   }
 
   return Buffer.from(key, "hex");
@@ -57,7 +57,7 @@ function decrypt(value) {
   const [ivHex, tagHex, encryptedHex] = value.split(":");
 
   if (!ivHex || !tagHex || !encryptedHex) {
-    throw new Error("Invalid encrypted token format");
+    throw new Error("Invalid encrypted token");
   }
 
   const decipher = crypto.createDecipheriv(
@@ -78,9 +78,7 @@ function authenticate(req, res, next) {
   const apiKey = process.env.CONNECTOR_API_KEY;
 
   if (!apiKey) {
-    return res.status(503).json({
-      error: "Connector API key not configured"
-    });
+    return res.status(503).json({ error: "API key not configured" });
   }
 
   if (req.headers["x-api-key"] !== apiKey) {
@@ -92,7 +90,7 @@ function authenticate(req, res, next) {
 
 async function initializeDatabase() {
   if (!process.env.DATABASE_URL) {
-    throw new Error("DATABASE_URL is missing in Railway variables");
+    throw new Error("DATABASE_URL is missing");
   }
 
   await pool.query("SELECT NOW()");
@@ -152,7 +150,7 @@ async function exchangeCode(code, verifier) {
 
 async function saveConnection(merchantId, data) {
   if (!merchantId || !data.access_token || !data.refresh_token) {
-    throw new Error("Lithos returned incomplete connection information");
+    throw new Error("Incomplete token response from Lithos");
   }
 
   await pool.query(
@@ -285,7 +283,7 @@ async function refreshAccessToken(merchantId) {
     }
 
     if (!data.access_token || !data.refresh_token) {
-      throw new Error("Lithos did not return both renewed tokens");
+      throw new Error("Lithos did not return renewed tokens");
     }
 
     await client.query(
@@ -327,7 +325,7 @@ async function refreshAccessToken(merchantId) {
           [merchantId]
         );
       } catch (error) {
-        console.error("Could not release database lock:", error.message);
+        console.error("Database lock release error:", error.message);
       }
     }
 
@@ -345,15 +343,51 @@ app.get("/", (_req, res) => {
 app.get("/health", async (_req, res) => {
   try {
     await pool.query("SELECT 1");
-    res.json({
-      status: "ok",
-      database: "connected"
-    });
+    res.json({ status: "ok", database: "connected" });
   } catch (error) {
-    console.error("Health check database error:", error.message);
+    console.error("Health check error:", error.message);
     res.status(503).json({
       status: "error",
       database: "unavailable"
+    });
+  }
+});
+
+/*
+ * Public diagnostic endpoint.
+ * It never returns credentials, access tokens or refresh tokens.
+ */
+app.get("/diagnostics", async (_req, res) => {
+  try {
+    const expectedMerchant = process.env.LITHOS_MERCHANT_ID;
+
+    const result = await pool.query(
+      `SELECT merchant_id, status, access_expires_at, updated_at
+       FROM lithos_connections
+       WHERE merchant_id = $1`,
+      [String(expectedMerchant || "")]
+    );
+
+    const row = result.rows[0];
+
+    res.json({
+      server: "online",
+      database: "connected",
+      expected_merchant_configured: Boolean(expectedMerchant),
+      connection_found: Boolean(row),
+      merchant_matches: Boolean(row),
+      connection_status: row ? row.status : "not_connected",
+      access_token_valid: row
+        ? new Date(row.access_expires_at).getTime() > Date.now()
+        : false,
+      last_connection_update: row ? row.updated_at : null
+    });
+  } catch (error) {
+    console.error("Diagnostics error:", error.message);
+    res.status(500).json({
+      server: "online",
+      database: "error",
+      message: "Diagnostic query failed"
     });
   }
 });
@@ -519,9 +553,7 @@ app.post(
   authenticate,
   async (req, res) => {
     try {
-      const result = await getValidAccessToken(
-        req.params.merchantId
-      );
+      const result = await getValidAccessToken(req.params.merchantId);
 
       res.json({
         status: "ready",
@@ -530,7 +562,7 @@ app.post(
         message: "A valid Lithos access token is available."
       });
     } catch (error) {
-      console.error("Token refresh endpoint error:", error.message);
+      console.error("Refresh endpoint error:", error.message);
       res.status(502).json({
         status: "refresh_failed",
         message: "Could not obtain a valid Lithos access token."
