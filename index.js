@@ -17,6 +17,8 @@ const TOKEN_URL = "https://api.lithospos.com/v1/oauth/token";
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   connectionTimeoutMillis: 10000,
+  idleTimeoutMillis: 30000,
+  max: 5
 });
 
 const refreshLocks = new Map();
@@ -25,7 +27,7 @@ function getEncryptionKey() {
   const key = process.env.TOKEN_ENCRYPTION_KEY;
 
   if (!key || !/^[a-f0-9]{64}$/i.test(key)) {
-    throw new Error("TOKEN_ENCRYPTION_KEY must be 64 hex characters");
+    throw new Error("TOKEN_ENCRYPTION_KEY must contain 64 hexadecimal characters");
   }
 
   return Buffer.from(key, "hex");
@@ -41,20 +43,22 @@ function encrypt(value) {
 
   const encrypted = Buffer.concat([
     cipher.update(value, "utf8"),
-    cipher.final(),
+    cipher.final()
   ]);
-
-  const tag = cipher.getAuthTag();
 
   return [
     iv.toString("hex"),
-    tag.toString("hex"),
-    encrypted.toString("hex"),
+    cipher.getAuthTag().toString("hex"),
+    encrypted.toString("hex")
   ].join(":");
 }
 
 function decrypt(value) {
   const [ivHex, tagHex, encryptedHex] = value.split(":");
+
+  if (!ivHex || !tagHex || !encryptedHex) {
+    throw new Error("Invalid encrypted token format");
+  }
 
   const decipher = crypto.createDecipheriv(
     "aes-256-gcm",
@@ -66,11 +70,33 @@ function decrypt(value) {
 
   return Buffer.concat([
     decipher.update(Buffer.from(encryptedHex, "hex")),
-    decipher.final(),
+    decipher.final()
   ]).toString("utf8");
 }
 
+function authenticate(req, res, next) {
+  const apiKey = process.env.CONNECTOR_API_KEY;
+
+  if (!apiKey) {
+    return res.status(503).json({
+      error: "Connector API key not configured"
+    });
+  }
+
+  if (req.headers["x-api-key"] !== apiKey) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+
+  next();
+}
+
 async function initializeDatabase() {
+  if (!process.env.DATABASE_URL) {
+    throw new Error("DATABASE_URL is missing in Railway variables");
+  }
+
+  await pool.query("SELECT NOW()");
+
   await pool.query(`
     CREATE TABLE IF NOT EXISTS lithos_oauth_states (
       state_hash TEXT PRIMARY KEY,
@@ -92,22 +118,8 @@ async function initializeDatabase() {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `);
-}
 
-function authenticate(req, res, next) {
-  const apiKey = process.env.CONNECTOR_API_KEY;
-
-  if (!apiKey) {
-    return res.status(503).json({
-      error: "Connector API key not configured",
-    });
-  }
-
-  if (req.headers["x-api-key"] !== apiKey) {
-    return res.status(401).json({ error: "Unauthorized" });
-  }
-
-  next();
+  console.log("PostgreSQL connected and tables verified");
 }
 
 async function exchangeCode(code, verifier) {
@@ -115,7 +127,7 @@ async function exchangeCode(code, verifier) {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
-      Accept: "application/json",
+      Accept: "application/json"
     },
     body: new URLSearchParams({
       grant_type: "authorization_code",
@@ -123,30 +135,25 @@ async function exchangeCode(code, verifier) {
       redirect_uri: REDIRECT_URI,
       client_id: process.env.LITHOS_CLIENT_ID,
       client_secret: process.env.LITHOS_CLIENT_SECRET,
-      code_verifier: verifier,
-    }),
+      code_verifier: verifier
+    })
   });
 
   const data = await response.json().catch(() => ({}));
 
   if (!response.ok) {
-    throw new Error(data.error_description || data.error || "Token exchange failed");
+    throw new Error(
+      `Lithos token exchange failed: ${data.error_description || data.error || response.status}`
+    );
   }
 
   return data;
 }
 
 async function saveConnection(merchantId, data) {
-  if (
-    !data.access_token ||
-    !data.refresh_token ||
-    !merchantId
-  ) {
-    throw new Error("Lithos returned incomplete connection data");
+  if (!merchantId || !data.access_token || !data.refresh_token) {
+    throw new Error("Lithos returned incomplete connection information");
   }
-
-  const apiBaseUrl =
-    data.api_base_url || "https://api.lithospos.com/v1/";
 
   await pool.query(
     `
@@ -161,10 +168,13 @@ async function saveConnection(merchantId, data) {
       status,
       updated_at
     )
-    VALUES ($1, $2, $3, NOW() + ($4 * INTERVAL '1 second'),
+    VALUES (
+      $1, $2, $3,
+      NOW() + ($4 * INTERVAL '1 second'),
       CASE WHEN $5::bigint IS NULL THEN NULL
-      ELSE NOW() + ($5 * INTERVAL '1 second') END,
-      $6, $7, 'connected', NOW())
+        ELSE NOW() + ($5 * INTERVAL '1 second') END,
+      $6, $7, 'connected', NOW()
+    )
     ON CONFLICT (merchant_id) DO UPDATE SET
       refresh_token_encrypted = EXCLUDED.refresh_token_encrypted,
       access_token_encrypted = EXCLUDED.access_token_encrypted,
@@ -183,8 +193,8 @@ async function saveConnection(merchantId, data) {
       data.refresh_token_expires_in
         ? Number(data.refresh_token_expires_in)
         : null,
-      apiBaseUrl,
-      data.scope || null,
+      data.api_base_url || "https://api.lithospos.com/v1/",
+      data.scope || null
     ]
   );
 }
@@ -208,12 +218,14 @@ async function getValidAccessToken(merchantId) {
 
 async function refreshAccessToken(merchantId) {
   const client = await pool.connect();
+  let lockAcquired = false;
 
   try {
     await client.query(
       "SELECT pg_advisory_lock(hashtext($1))",
       [merchantId]
     );
+    lockAcquired = true;
 
     const result = await client.query(
       `SELECT * FROM lithos_connections
@@ -233,7 +245,7 @@ async function refreshAccessToken(merchantId) {
     ) {
       return {
         accessToken: decrypt(connection.access_token_encrypted),
-        apiBaseUrl: connection.api_base_url,
+        apiBaseUrl: connection.api_base_url
       };
     }
 
@@ -245,14 +257,14 @@ async function refreshAccessToken(merchantId) {
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
-        Accept: "application/json",
+        Accept: "application/json"
       },
       body: new URLSearchParams({
         grant_type: "refresh_token",
         refresh_token: refreshToken,
         client_id: process.env.LITHOS_CLIENT_ID,
-        client_secret: process.env.LITHOS_CLIENT_SECRET,
-      }),
+        client_secret: process.env.LITHOS_CLIENT_SECRET
+      })
     });
 
     const data = await response.json().catch(() => ({}));
@@ -268,15 +280,14 @@ async function refreshAccessToken(merchantId) {
       }
 
       throw new Error(
-        data.error_description || data.error || "Token refresh failed"
+        `Token refresh failed: ${data.error_description || data.error || response.status}`
       );
     }
 
     if (!data.access_token || !data.refresh_token) {
-      throw new Error("Lithos did not return both new tokens");
+      throw new Error("Lithos did not return both renewed tokens");
     }
 
-    // Save the rotated refresh token before using the new access token.
     await client.query(
       `
       UPDATE lithos_connections SET
@@ -300,41 +311,49 @@ async function refreshAccessToken(merchantId) {
           ? Number(data.refresh_token_expires_in)
           : null,
         data.api_base_url || connection.api_base_url,
-        data.scope || connection.scope,
+        data.scope || connection.scope
       ]
     );
 
     return {
       accessToken: data.access_token,
-      apiBaseUrl: data.api_base_url || connection.api_base_url,
+      apiBaseUrl: data.api_base_url || connection.api_base_url
     };
   } finally {
-    try {
-      await client.query(
-        "SELECT pg_advisory_unlock(hashtext($1))",
-        [merchantId]
-      );
-    } finally {
-      client.release();
+    if (lockAcquired) {
+      try {
+        await client.query(
+          "SELECT pg_advisory_unlock(hashtext($1))",
+          [merchantId]
+        );
+      } catch (error) {
+        console.error("Could not release database lock:", error.message);
+      }
     }
+
+    client.release();
   }
 }
 
 app.get("/", (_req, res) => {
   res.json({
     status: "online",
-    message: "Lithos Connector is running",
+    message: "Lithos Connector is running"
   });
 });
 
 app.get("/health", async (_req, res) => {
   try {
     await pool.query("SELECT 1");
-    res.json({ status: "ok", database: "connected" });
-  } catch (_error) {
+    res.json({
+      status: "ok",
+      database: "connected"
+    });
+  } catch (error) {
+    console.error("Health check database error:", error.message);
     res.status(503).json({
       status: "error",
-      database: "unavailable",
+      database: "unavailable"
     });
   }
 });
@@ -342,15 +361,17 @@ app.get("/health", async (_req, res) => {
 app.get("/api/status", authenticate, async (_req, res) => {
   try {
     const result = await pool.query(
-      "SELECT COUNT(*)::int AS connections FROM lithos_connections WHERE status = 'connected'"
+      `SELECT COUNT(*)::int AS connections
+       FROM lithos_connections WHERE status = 'connected'`
     );
 
     res.json({
       status: "authenticated",
       database: "connected",
-      connected_merchants: result.rows[0].connections,
+      connected_merchants: result.rows[0].connections
     });
-  } catch (_error) {
+  } catch (error) {
+    console.error("Status query error:", error.message);
     res.status(500).json({ error: "Database query failed" });
   }
 });
@@ -362,12 +383,13 @@ app.get("/connect/lithos", async (_req, res) => {
       !process.env.LITHOS_CLIENT_SECRET
     ) {
       return res.status(503).json({
-        error: "Lithos credentials are not configured",
+        error: "Lithos credentials are not configured"
       });
     }
 
     const state = crypto.randomBytes(32).toString("hex");
     const verifier = crypto.randomBytes(48).toString("base64url");
+
     const challenge = crypto
       .createHash("sha256")
       .update(verifier)
@@ -394,9 +416,10 @@ app.get("/connect/lithos", async (_req, res) => {
     url.searchParams.set("code_challenge_method", "S256");
 
     res.redirect(url.toString());
-  } catch (_error) {
+  } catch (error) {
+    console.error("OAuth start error:", error.message);
     res.status(500).json({
-      error: "Could not start Lithos authorization",
+      error: "Could not start Lithos authorization"
     });
   }
 });
@@ -405,7 +428,9 @@ app.get("/connect/lithos/callback", async (req, res) => {
   const { code, state, error } = req.query;
 
   if (typeof state !== "string") {
-    return res.status(400).json({ error: "Invalid authorization state" });
+    return res.status(400).json({
+      error: "Invalid authorization state"
+    });
   }
 
   try {
@@ -423,19 +448,21 @@ app.get("/connect/lithos/callback", async (req, res) => {
 
     if (!stateResult.rows.length) {
       return res.status(400).json({
-        error: "Invalid, expired, or already used authorization state",
+        error: "Invalid, expired, or already used authorization state"
       });
     }
 
     if (error) {
       return res.status(400).json({
         status: "authorization_denied",
-        error: String(error),
+        error: String(error)
       });
     }
 
     if (typeof code !== "string" || !code) {
-      return res.status(400).json({ error: "Authorization code missing" });
+      return res.status(400).json({
+        error: "Authorization code missing"
+      });
     }
 
     const verifier = decrypt(
@@ -449,7 +476,7 @@ app.get("/connect/lithos/callback", async (req, res) => {
 
     if (!merchantId) {
       return res.status(502).json({
-        error: "Lithos did not return a merchant ID",
+        error: "Lithos did not return a merchant ID"
       });
     }
 
@@ -458,13 +485,13 @@ app.get("/connect/lithos/callback", async (req, res) => {
     res.json({
       status: "connected",
       message: "Lithos authorization succeeded. Tokens saved securely.",
-      merchant_id: String(merchantId),
-      next_step: "Connection is ready for data queries.",
+      merchant_id: String(merchantId)
     });
-  } catch (_error) {
+  } catch (error) {
+    console.error("OAuth callback error:", error.message);
     res.status(502).json({
       status: "connection_error",
-      message: "Could not complete or save the Lithos connection.",
+      message: "Could not complete or save the Lithos connection."
     });
   }
 });
@@ -479,8 +506,11 @@ app.get("/api/lithos/connections", authenticate, async (_req, res) => {
     );
 
     res.json({ connections: result.rows });
-  } catch (_error) {
-    res.status(500).json({ error: "Could not read connections" });
+  } catch (error) {
+    console.error("Connections query error:", error.message);
+    res.status(500).json({
+      error: "Could not read connections"
+    });
   }
 });
 
@@ -489,18 +519,21 @@ app.post(
   authenticate,
   async (req, res) => {
     try {
-      const result = await getValidAccessToken(req.params.merchantId);
+      const result = await getValidAccessToken(
+        req.params.merchantId
+      );
 
       res.json({
         status: "ready",
         merchant_id: req.params.merchantId,
         api_base_url: result.apiBaseUrl,
-        message: "A valid access token is available and stored securely.",
+        message: "A valid Lithos access token is available."
       });
-    } catch (_error) {
+    } catch (error) {
+      console.error("Token refresh endpoint error:", error.message);
       res.status(502).json({
         status: "refresh_failed",
-        message: "Could not obtain a valid Lithos access token.",
+        message: "Could not obtain a valid Lithos access token."
       });
     }
   }
@@ -508,13 +541,23 @@ app.post(
 
 const PORT = process.env.PORT || 3000;
 
-initializeDatabase()
-  .then(() => {
+async function startServer() {
+  try {
+    await initializeDatabase();
+
     app.listen(PORT, "0.0.0.0", () => {
       console.log("Lithos Connector running on port " + PORT);
     });
-  })
-  .catch((_error) => {
-    console.error("Database initialization failed. Server not started.");
+  } catch (error) {
+    console.error("DATABASE STARTUP ERROR:", {
+      message: error.message,
+      code: error.code || null,
+      detail: error.detail || null,
+      hint: error.hint || null
+    });
+
     process.exit(1);
-  });
+  }
+}
+
+startServer();
