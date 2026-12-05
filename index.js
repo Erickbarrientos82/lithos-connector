@@ -1595,8 +1595,8 @@ app.get("/sandbox-recipe-production-diagnostic", authenticate, async (_req, res)
       ? connection.apiBaseUrl
       : `${connection.apiBaseUrl}/`;
 
-    async function readDetail(resource) {
-      const url = new URL(`${resource}/9001`, base);
+async function readDetail(path) {
+  const url = new URL(path, base);
 
       try {
         const response = await fetch(url, {
@@ -1623,10 +1623,10 @@ app.get("/sandbox-recipe-production-diagnostic", authenticate, async (_req, res)
       }
     }
 
-    const [recipe, production] = await Promise.all([
-      readDetail("recipes"),
-      readDetail("productions")
-    ]);
+const [recipe, production] = await Promise.all([
+  readDetail("recipes/9001/full"),
+  readDetail("productions/9001")
+]);
 
     return res.json({
       status: recipe.success && production.success
