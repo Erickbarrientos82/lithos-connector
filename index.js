@@ -423,10 +423,17 @@ app.get("/sandbox-sales-test", async (req, res) => {
         url.searchParams.set("storeId", String(storeId));
       }
       if (paginated) {
-        url.searchParams.set("page", "1");
-        url.searchParams.set("limit", "10");
-      }
+  const page = String(req.query.page || "1");
+  const limit = String(req.query.limit || "10");
 
+  if (!/^\d+$/.test(page) || Number(page) < 1 ||
+      !/^\d+$/.test(limit) || Number(limit) < 1 || Number(limit) > 100) {
+    throw new Error("Invalid page or limit.");
+  }
+
+  url.searchParams.set("page", page);
+  url.searchParams.set("limit", limit);
+}
       const response = await fetch(url, {
         method: "GET",
         headers: {
