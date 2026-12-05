@@ -1232,6 +1232,79 @@ app.get("/sandbox-purchase-order-detail/:id", authenticate, async (req, res) => 
     });
   }
 });
+/*
+ * Consulta individual de clientes.
+ * Solo lectura. Exclusivamente Sandbox merchant 15010.
+ */
+app.get("/sandbox-customer-detail/:id", authenticate, async (req, res) => {
+  const merchantId = String(process.env.LITHOS_MERCHANT_ID || "");
+
+  if (merchantId !== "15010") {
+    return res.status(403).json({
+      status: "blocked",
+      message: "Only Sandbox merchant 15010 is allowed."
+    });
+  }
+
+  const customerId = String(req.params.id || "");
+
+  if (!/^\d+$/.test(customerId) || Number(customerId) <= 0) {
+    return res.status(400).json({
+      status: "error",
+      message: "Invalid customer ID."
+    });
+  }
+
+  try {
+    const connection = await getValidAccessToken(merchantId);
+    const base = connection.apiBaseUrl.endsWith("/")
+      ? connection.apiBaseUrl
+      : `${connection.apiBaseUrl}/`;
+
+    const url = new URL(`customers/${customerId}`, base);
+
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${connection.accessToken}`,
+        Accept: "application/json"
+      }
+    });
+
+    const body = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      return res.status(response.status).json({
+        status: "error",
+        environment: "Sandbox",
+        merchant_id: merchantId,
+        customer_id: Number(customerId),
+        read_only: true,
+        http_status: response.status,
+        error: body.code || body.error || body.message ||
+          "Lithos customer detail request failed."
+      });
+    }
+
+    return res.json({
+      status: "success",
+      environment: "Sandbox",
+      merchant_id: merchantId,
+      customer_id: Number(customerId),
+      read_only: true,
+      data: body.data ?? body,
+      note: "Read-only query. No customer data was changed."
+    });
+  } catch (error) {
+    console.error("Sandbox customer detail error:", error.message);
+
+    return res.status(502).json({
+      status: "error",
+      environment: "Sandbox",
+      message: "Could not retrieve customer detail."
+    });
+  }
+});
 const PORT = process.env.PORT || 3000;
 
 async function startServer() {
