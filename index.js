@@ -1159,6 +1159,79 @@ app.get("/sandbox-sales-audit", authenticate, async (req, res) => {
     });
   }
 });
+/*
+ * Consulta individual de una orden de compra.
+ * Solo lectura. Exclusivamente Sandbox merchant 15010.
+ */
+app.get("/sandbox-purchase-order-detail/:id", authenticate, async (req, res) => {
+  const merchantId = String(process.env.LITHOS_MERCHANT_ID || "");
+
+  if (merchantId !== "15010") {
+    return res.status(403).json({
+      status: "blocked",
+      message: "Only Sandbox merchant 15010 is allowed."
+    });
+  }
+
+  const purchaseOrderId = String(req.params.id || "");
+
+  if (!/^\d+$/.test(purchaseOrderId) || Number(purchaseOrderId) <= 0) {
+    return res.status(400).json({
+      status: "error",
+      message: "Invalid purchase order ID."
+    });
+  }
+
+  try {
+    const connection = await getValidAccessToken(merchantId);
+    const base = connection.apiBaseUrl.endsWith("/")
+      ? connection.apiBaseUrl
+      : `${connection.apiBaseUrl}/`;
+
+    const url = new URL(`purchase-orders/${purchaseOrderId}`, base);
+
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${connection.accessToken}`,
+        Accept: "application/json"
+      }
+    });
+
+    const body = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      return res.status(response.status).json({
+        status: "error",
+        environment: "Sandbox",
+        merchant_id: merchantId,
+        purchase_order_id: Number(purchaseOrderId),
+        read_only: true,
+        http_status: response.status,
+        error: body.code || body.error || body.message ||
+          "Lithos purchase order detail request failed."
+      });
+    }
+
+    return res.json({
+      status: "success",
+      environment: "Sandbox",
+      merchant_id: merchantId,
+      purchase_order_id: Number(purchaseOrderId),
+      read_only: true,
+      data: body.data ?? body,
+      note: "Read-only query. No purchase order or inventory data was changed."
+    });
+  } catch (error) {
+    console.error("Sandbox purchase order detail error:", error.message);
+
+    return res.status(502).json({
+      status: "error",
+      environment: "Sandbox",
+      message: "Could not retrieve purchase order detail."
+    });
+  }
+});
 const PORT = process.env.PORT || 3000;
 
 async function startServer() {
