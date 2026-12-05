@@ -770,6 +770,82 @@ app.get("/sandbox-full-audit", async (_req, res) => {
     });
   }
 });
+
+/*
+ * Diagnóstico de modificadores.
+ * Solo lectura y exclusivamente Sandbox merchant 15010.
+ */
+app.get("/sandbox-modifier-detail/:id", authenticate, async (req, res) => {
+  const merchantId = String(process.env.LITHOS_MERCHANT_ID || "");
+
+  if (merchantId !== "15010") {
+    return res.status(403).json({
+      status: "blocked",
+      message: "Only Sandbox merchant 15010 is allowed."
+    });
+  }
+
+  const modifierId = String(req.params.id);
+
+  if (!/^\d+$/.test(modifierId)) {
+    return res.status(400).json({
+      status: "error",
+      message: "Invalid modifier ID."
+    });
+  }
+
+  try {
+    const connection = await getValidAccessToken(merchantId);
+    const base = connection.apiBaseUrl.endsWith("/")
+      ? connection.apiBaseUrl
+      : `${connection.apiBaseUrl}/`;
+
+    const url = new URL("modifiers", base);
+    url.searchParams.set("page", "1");
+    url.searchParams.set("limit", "100");
+
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${connection.accessToken}`,
+        Accept: "application/json"
+      }
+    });
+
+    const body = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      return res.status(502).json({
+        status: "error",
+        http_status: response.status,
+        message: "LithosPOS modifier query failed."
+      });
+    }
+
+    const rows = Array.isArray(body.data) ? body.data : [];
+    const modifier = rows.find(
+      item => String(item.id ?? item.ID) === modifierId
+    );
+
+    return res.json({
+      status: "success",
+      environment: "Sandbox",
+      merchant_id: merchantId,
+      read_only: true,
+      modifier_id: modifierId,
+      found: Boolean(modifier),
+      data: modifier || null
+    });
+
+  } catch (error) {
+    console.error("Modifier diagnostic error:", error.message);
+
+    return res.status(502).json({
+      status: "error",
+      message: "Could not retrieve modifier details."
+    });
+  }
+});
 /*
  * Auditoría de catálogo, precios y existencias.
  * Solo lectura. Exclusivamente Sandbox merchant 15010.
