@@ -770,6 +770,209 @@ app.get("/sandbox-full-audit", async (_req, res) => {
     });
   }
 });
+/*
+ * Auditoría de catálogo, precios y existencias.
+ * Solo lectura. Exclusivamente Sandbox merchant 15010.
+ */
+app.get("/sandbox-catalogue-audit", authenticate, async (req, res) => {
+  const merchantId = String(process.env.LITHOS_MERCHANT_ID || "");
+
+  if (merchantId !== "15010") {
+    return res.status(403).json({
+      status: "blocked",
+      message: "Only Sandbox merchant 15010 is allowed."
+    });
+  }
+
+  const storeId = String(req.query.storeId || "1");
+
+  if (!/^\d+$/.test(storeId)) {
+    return res.status(400).json({
+      status: "error",
+      message: "Invalid storeId."
+    });
+  }
+
+  try {
+    const connection = await getValidAccessToken(merchantId);
+    const base = connection.apiBaseUrl.endsWith("/")
+      ? connection.apiBaseUrl
+      : `${connection.apiBaseUrl}/`;
+
+    async function getJson(path) {
+      const url = new URL(path, base);
+
+      const response = await fetch(url, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${connection.accessToken}`,
+          Accept: "application/json"
+        }
+      });
+
+      const body = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        return {
+          success: false,
+          http_status: response.status,
+          error: body.code || body.error || body.message || "API error"
+        };
+      }
+
+      return {
+        success: true,
+        data: body.data ?? body,
+        meta: body.meta ?? null
+      };
+    }
+
+    // Consultar todos los artículos de la tienda.
+    const items = [];
+    let page = 1;
+    let reportedTotal = null;
+    const limit = 100;
+
+    while (page <= 100) {
+      const url = new URL("items", base);
+      url.searchParams.set("storeId", storeId);
+      url.searchParams.set("page", String(page));
+      url.searchParams.set("limit", String(limit));
+
+      const response = await fetch(url, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${connection.accessToken}`,
+          Accept: "application/json"
+        }
+      });
+
+      const body = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        return res.status(502).json({
+          status: "error",
+          environment: "Sandbox",
+          http_status: response.status,
+          message: "Could not retrieve catalogue."
+        });
+      }
+
+      const batch = Array.isArray(body.data) ? body.data : [];
+      items.push(...batch);
+
+      if (body.meta && Number.isFinite(Number(body.meta.total))) {
+        reportedTotal = Number(body.meta.total);
+      }
+
+      if (
+        !body.meta ||
+        batch.length === 0 ||
+        (reportedTotal !== null && items.length >= reportedTotal) ||
+        batch.length < limit
+      ) {
+        break;
+      }
+
+      page++;
+    }
+
+    // Consultar detalle y definición de cada artículo.
+    const details = new Array(items.length);
+    let nextIndex = 0;
+
+    async function worker() {
+      while (true) {
+        const index = nextIndex++;
+
+        if (index >= items.length) return;
+
+        const item = items[index];
+        const id = Number(item.id);
+
+        if (!Number.isInteger(id) || id <= 0) {
+          details[index] = {
+            id: item.id ?? null,
+            list_row: item,
+            store_detail: {
+              success: false,
+              error: "Invalid item ID"
+            },
+            full_definition: {
+              success: false,
+              error: "Invalid item ID"
+            }
+          };
+          continue;
+        }
+
+        const [storeDetail, fullDefinition] = await Promise.all([
+          getJson(`items/${id}?storeId=${encodeURIComponent(storeId)}`),
+          getJson(`items/${id}/full`)
+        ]);
+
+        details[index] = {
+          id,
+          list_row: item,
+          store_detail: storeDetail,
+          full_definition: fullDefinition
+        };
+      }
+    }
+
+    await Promise.all(
+      Array.from(
+        { length: Math.min(5, items.length) },
+        () => worker()
+      )
+    );
+
+    const storeOk = details.filter(
+      item => item.store_detail?.success
+    ).length;
+
+    const fullOk = details.filter(
+      item => item.full_definition?.success
+    ).length;
+
+    const paginationComplete =
+      reportedTotal === null || items.length >= reportedTotal;
+
+    res.json({
+      status:
+        paginationComplete &&
+        storeOk === items.length &&
+        fullOk === items.length
+          ? "success"
+          : "partial_success",
+
+      environment: "Sandbox",
+      merchant_id: merchantId,
+      store_id: storeId,
+      read_only: true,
+
+      items_listed: items.length,
+      reported_total: reportedTotal,
+      pagination_complete: paginationComplete,
+
+      store_details_succeeded: storeOk,
+      full_definitions_succeeded: fullOk,
+
+      note: "Read-only audit. No records were created, updated or deleted.",
+
+      items: details
+    });
+
+  } catch (error) {
+    console.error("Sandbox catalogue audit error:", error.message);
+
+    res.status(502).json({
+      status: "error",
+      environment: "Sandbox",
+      message: "Could not complete catalogue audit."
+    });
+  }
+});
 const PORT = process.env.PORT || 3000;
 
 async function startServer() {
