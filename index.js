@@ -78,11 +78,15 @@ function authenticate(req, res, next) {
   const apiKey = process.env.CONNECTOR_API_KEY;
 
   if (!apiKey) {
-    return res.status(503).json({ error: "API key not configured" });
+    return res.status(503).json({
+      error: "API key not configured"
+    });
   }
 
   if (req.headers["x-api-key"] !== apiKey) {
-    return res.status(401).json({ error: "Unauthorized" });
+    return res.status(401).json({
+      error: "Unauthorized"
+    });
   }
 
   next();
@@ -141,7 +145,9 @@ async function exchangeCode(code, verifier) {
 
   if (!response.ok) {
     throw new Error(
-      `Lithos token exchange failed: ${data.error_description || data.error || response.status}`
+      `Lithos token exchange failed: ${
+        data.code || data.error || response.status
+      }`
     );
   }
 
@@ -223,6 +229,7 @@ async function refreshAccessToken(merchantId) {
       "SELECT pg_advisory_lock(hashtext($1))",
       [merchantId]
     );
+
     lockAcquired = true;
 
     const result = await client.query(
@@ -278,7 +285,9 @@ async function refreshAccessToken(merchantId) {
       }
 
       throw new Error(
-        `Token refresh failed: ${data.error_description || data.error || response.status}`
+        `Token refresh failed: ${
+          data.code || data.error || response.status
+        }`
       );
     }
 
@@ -343,9 +352,14 @@ app.get("/", (_req, res) => {
 app.get("/health", async (_req, res) => {
   try {
     await pool.query("SELECT 1");
-    res.json({ status: "ok", database: "connected" });
+
+    res.json({
+      status: "ok",
+      database: "connected"
+    });
   } catch (error) {
     console.error("Health check error:", error.message);
+
     res.status(503).json({
       status: "error",
       database: "unavailable"
@@ -353,41 +367,84 @@ app.get("/health", async (_req, res) => {
   }
 });
 
-/*
- * Public diagnostic endpoint.
- * It never returns credentials, access tokens or refresh tokens.
- */
+/* Diagnóstico y prueba de lectura de LithosPOS */
 app.get("/diagnostics", async (_req, res) => {
   try {
-    const expectedMerchant = process.env.LITHOS_MERCHANT_ID;
+    const merchantId = process.env.LITHOS_MERCHANT_ID;
 
-    const result = await pool.query(
-      `SELECT merchant_id, status, access_expires_at, updated_at
-       FROM lithos_connections
-       WHERE merchant_id = $1`,
-      [String(expectedMerchant || "")]
-    );
+    if (!merchantId) {
+      return res.status(503).json({
+        status: "error",
+        message: "Merchant ID is not configured"
+      });
+    }
 
-    const row = result.rows[0];
+    const connection = await getValidAccessToken(merchantId);
+
+    async function readLithos(resource) {
+      const url = new URL(resource, connection.apiBaseUrl);
+
+      url.searchParams.set("page", "1");
+      url.searchParams.set("limit", "5");
+
+      const response = await fetch(url, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${connection.accessToken}`,
+          Accept: "application/json"
+        }
+      });
+
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        const error = new Error(
+          `${resource}: ${data.code || data.error || response.status}`
+        );
+
+        error.status = response.status;
+        throw error;
+      }
+
+      return data;
+    }
+
+    const [stores, items, categories] = await Promise.all([
+      readLithos("stores"),
+      readLithos("items"),
+      readLithos("categories")
+    ]);
 
     res.json({
-      server: "online",
-      database: "connected",
-      expected_merchant_configured: Boolean(expectedMerchant),
-      connection_found: Boolean(row),
-      merchant_matches: Boolean(row),
-      connection_status: row ? row.status : "not_connected",
-      access_token_valid: row
-        ? new Date(row.access_expires_at).getTime() > Date.now()
-        : false,
-      last_connection_update: row ? row.updated_at : null
+      status: "success",
+      merchant_id: String(merchantId),
+      api_connection: "connected",
+      tests: {
+        stores: {
+          success: true,
+          total: stores.meta?.total ?? stores.data?.length ?? null
+        },
+        items: {
+          success: true,
+          total: items.meta?.total ?? items.data?.length ?? null
+        },
+        categories: {
+          success: true,
+          total:
+            categories.meta?.total ??
+            categories.data?.length ??
+            null
+        }
+      },
+      message: "LithosPOS read-only tests completed"
     });
   } catch (error) {
-    console.error("Diagnostics error:", error.message);
-    res.status(500).json({
-      server: "online",
-      database: "error",
-      message: "Diagnostic query failed"
+    console.error("Lithos read test error:", error.message);
+
+    res.status(502).json({
+      status: "error",
+      message: "Lithos API read test failed",
+      http_status: error.status || null
     });
   }
 });
@@ -396,7 +453,8 @@ app.get("/api/status", authenticate, async (_req, res) => {
   try {
     const result = await pool.query(
       `SELECT COUNT(*)::int AS connections
-       FROM lithos_connections WHERE status = 'connected'`
+       FROM lithos_connections
+       WHERE status = 'connected'`
     );
 
     res.json({
@@ -406,7 +464,10 @@ app.get("/api/status", authenticate, async (_req, res) => {
     });
   } catch (error) {
     console.error("Status query error:", error.message);
-    res.status(500).json({ error: "Database query failed" });
+
+    res.status(500).json({
+      error: "Database query failed"
+    });
   }
 });
 
@@ -442,6 +503,7 @@ app.get("/connect/lithos", async (_req, res) => {
     );
 
     const url = new URL(AUTH_URL);
+
     url.searchParams.set("response_type", "code");
     url.searchParams.set("client_id", process.env.LITHOS_CLIENT_ID);
     url.searchParams.set("redirect_uri", REDIRECT_URI);
@@ -452,6 +514,7 @@ app.get("/connect/lithos", async (_req, res) => {
     res.redirect(url.toString());
   } catch (error) {
     console.error("OAuth start error:", error.message);
+
     res.status(500).json({
       error: "Could not start Lithos authorization"
     });
@@ -523,9 +586,10 @@ app.get("/connect/lithos/callback", async (req, res) => {
     });
   } catch (error) {
     console.error("OAuth callback error:", error.message);
+
     res.status(502).json({
       status: "connection_error",
-      message: "Could not complete or save the Lithos connection."
+      message: "Could not complete or save the Lithos connection"
     });
   }
 });
@@ -539,9 +603,12 @@ app.get("/api/lithos/connections", authenticate, async (_req, res) => {
        ORDER BY updated_at DESC`
     );
 
-    res.json({ connections: result.rows });
+    res.json({
+      connections: result.rows
+    });
   } catch (error) {
     console.error("Connections query error:", error.message);
+
     res.status(500).json({
       error: "Could not read connections"
     });
@@ -553,19 +620,22 @@ app.post(
   authenticate,
   async (req, res) => {
     try {
-      const result = await getValidAccessToken(req.params.merchantId);
+      const result = await getValidAccessToken(
+        req.params.merchantId
+      );
 
       res.json({
         status: "ready",
         merchant_id: req.params.merchantId,
         api_base_url: result.apiBaseUrl,
-        message: "A valid Lithos access token is available."
+        message: "A valid Lithos access token is available"
       });
     } catch (error) {
       console.error("Refresh endpoint error:", error.message);
+
       res.status(502).json({
         status: "refresh_failed",
-        message: "Could not obtain a valid Lithos access token."
+        message: "Could not obtain a valid Lithos access token"
       });
     }
   }
