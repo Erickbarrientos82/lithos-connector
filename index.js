@@ -1155,6 +1155,65 @@ app.get("/sandbox-catalogue-audit", authenticate, async (req, res) => {
       ? items.length >= reportedTotal
       : page <= 100 && (items.length === 0 || items.length % limit !== 0);
 
+
+    // Clasificación automática del catálogo LithosPOS.
+    function getField(obj, names) {
+      if (!obj || typeof obj !== "object") return undefined;
+
+      for (const [key, value] of Object.entries(obj)) {
+        if (names.includes(key.toLowerCase())) return value;
+      }
+
+      for (const value of Object.values(obj)) {
+        if (value && typeof value === "object") {
+          const found = getField(value, names);
+          if (found !== undefined) return found;
+        }
+      }
+
+      return undefined;
+    }
+
+    function toBoolean(value) {
+      if (value === true || value === 1 || value === "1" || value === "true") return true;
+      if (value === false || value === 0 || value === "0" || value === "false") return false;
+      return null;
+    }
+
+    const classifiedItems = details.map(item => {
+      const definition = item.full_definition?.success
+        ? item.full_definition.data
+        : null;
+
+      const isService = toBoolean(getField(definition, ["isservice"]));
+      const canSale = toBoolean(getField(definition, ["cansale"]));
+      const stockable = toBoolean(getField(definition, ["stockable"]));
+
+      let classification = "unknown";
+
+      if (isService === true) classification = "service";
+      else if (isService === false && canSale === true) classification = "sale_product";
+      else if (isService === false && stockable === true) classification = "inventory_item";
+      else if (isService === false && canSale === false) classification = "non_sale_item";
+
+      return {
+        ...item,
+        classification,
+        catalogue_flags: {
+          is_service: isService,
+          can_sale: canSale,
+          stockable
+        }
+      };
+    });
+
+    const classificationSummary = {
+      services: classifiedItems.filter(x => x.classification === "service").length,
+      sale_products: classifiedItems.filter(x => x.classification === "sale_product").length,
+      inventory_items: classifiedItems.filter(x => x.classification === "inventory_item").length,
+      non_sale_items: classifiedItems.filter(x => x.classification === "non_sale_item").length,
+      unknown: classifiedItems.filter(x => x.classification === "unknown").length
+    };
     res.json({
       status:
         paginationComplete &&
@@ -1177,7 +1236,8 @@ app.get("/sandbox-catalogue-audit", authenticate, async (req, res) => {
 
       note: "Read-only audit. No records were created, updated or deleted.",
 
-      items: details
+      classification_summary: classificationSummary,
+items: classifiedItems
     });
 
   } catch (error) {
