@@ -1573,8 +1573,85 @@ app.get("/sandbox-menu-detail/:id", authenticate, async (req, res) => {
     });
   }
 });
-const PORT = process.env.PORT || 3000;
 
+const PORT = process.env.PORT || 3000;
+/*
+ * Diagnóstico de detalle de recetas y producciones.
+ * Solo lectura. Exclusivamente Sandbox merchant 15010.
+ */
+app.get("/sandbox-recipe-production-diagnostic", authenticate, async (_req, res) => {
+  const merchantId = String(process.env.LITHOS_MERCHANT_ID || "");
+
+  if (merchantId !== "15010") {
+    return res.status(403).json({
+      status: "blocked",
+      message: "Only Sandbox merchant 15010 is allowed."
+    });
+  }
+
+  try {
+    const connection = await getValidAccessToken(merchantId);
+    const base = connection.apiBaseUrl.endsWith("/")
+      ? connection.apiBaseUrl
+      : `${connection.apiBaseUrl}/`;
+
+    async function readDetail(resource) {
+      const url = new URL(`${resource}/9001`, base);
+
+      try {
+        const response = await fetch(url, {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${connection.accessToken}`,
+            Accept: "application/json"
+          }
+        });
+
+        const body = await response.json().catch(() => null);
+
+        return {
+          success: response.ok,
+          http_status: response.status,
+          data: body
+        };
+      } catch (error) {
+        return {
+          success: false,
+          http_status: null,
+          error: error.message
+        };
+      }
+    }
+
+    const [recipe, production] = await Promise.all([
+      readDetail("recipes"),
+      readDetail("productions")
+    ]);
+
+    return res.json({
+      status: recipe.success && production.success
+        ? "success"
+        : "partial_success",
+      environment: "Sandbox",
+      merchant_id: merchantId,
+      read_only: true,
+      tests: {
+        recipe_9001: recipe,
+        production_9001: production
+      },
+      note: "GET requests only. No business data was modified."
+    });
+
+  } catch (error) {
+    console.error("Recipe/production diagnostic error:", error.message);
+
+    return res.status(502).json({
+      status: "error",
+      environment: "Sandbox",
+      message: "Could not complete recipe and production diagnostic."
+    });
+  }
+});
 async function startServer() {
   try {
     await initializeDatabase();
