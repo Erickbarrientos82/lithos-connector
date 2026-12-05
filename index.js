@@ -1305,6 +1305,114 @@ app.get("/sandbox-customer-detail/:id", authenticate, async (req, res) => {
     });
   }
 });
+/*
+ * Auditoría de compras por proveedor.
+ * Solo lectura. Exclusivamente Sandbox merchant 15010.
+ */
+app.get("/sandbox-supplier-purchases/:id", authenticate, async (req, res) => {
+  const merchantId = String(process.env.LITHOS_MERCHANT_ID || "");
+
+  if (merchantId !== "15010") {
+    return res.status(403).json({
+      status: "blocked",
+      message: "Only Sandbox merchant 15010 is allowed."
+    });
+  }
+
+  const supplierId = String(req.params.id || "");
+
+  if (!/^\d+$/.test(supplierId) || Number(supplierId) <= 0) {
+    return res.status(400).json({
+      status: "error",
+      message: "Invalid supplier ID."
+    });
+  }
+
+  const fromDate = String(req.query.fromDate || "");
+  const toDate = String(req.query.toDate || "");
+  const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+
+  if (
+    (fromDate && !datePattern.test(fromDate)) ||
+    (toDate && !datePattern.test(toDate))
+  ) {
+    return res.status(400).json({
+      status: "error",
+      message: "Dates must use YYYY-MM-DD."
+    });
+  }
+
+  if (fromDate && toDate && fromDate > toDate) {
+    return res.status(400).json({
+      status: "error",
+      message: "fromDate cannot be later than toDate."
+    });
+  }
+
+  try {
+    const connection = await getValidAccessToken(merchantId);
+    const base = connection.apiBaseUrl.endsWith("/")
+      ? connection.apiBaseUrl
+      : `${connection.apiBaseUrl}/`;
+
+    const url = new URL("purchase-orders", base);
+    url.searchParams.set("supplierId", supplierId);
+    url.searchParams.set("page", "1");
+    url.searchParams.set("limit", "100");
+
+    if (fromDate) url.searchParams.set("fromDate", fromDate);
+    if (toDate) url.searchParams.set("toDate", toDate);
+
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${connection.accessToken}`,
+        Accept: "application/json"
+      }
+    });
+
+    const body = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      return res.status(response.status).json({
+        status: "error",
+        environment: "Sandbox",
+        merchant_id: merchantId,
+        supplier_id: Number(supplierId),
+        read_only: true,
+        http_status: response.status,
+        error: body.code || body.error || body.message ||
+          "Lithos supplier purchase query failed."
+      });
+    }
+
+    return res.json({
+      status: "success",
+      environment: "Sandbox",
+      merchant_id: merchantId,
+      supplier_id: Number(supplierId),
+      read_only: true,
+      filters: {
+        fromDate: fromDate || null,
+        toDate: toDate || null,
+        page: 1,
+        limit: 100
+      },
+      data: body.data ?? body,
+      meta: body.meta ?? null,
+      note: "Purchase orders filtered by supplierId. No supplier data was changed."
+    });
+
+  } catch (error) {
+    console.error("Sandbox supplier purchases error:", error.message);
+
+    return res.status(502).json({
+      status: "error",
+      environment: "Sandbox",
+      message: "Could not retrieve supplier purchase history."
+    });
+  }
+});
 const PORT = process.env.PORT || 3000;
 
 async function startServer() {
