@@ -647,6 +647,132 @@ app.get("/sandbox-full-audit", async (_req, res) => {
       status: "blocked",
       message: "This audit endpoint is restricted to Sandbox merchant 15010."
     });
+/*
+ * Auditoría de ajustes y transferencias.
+ * Solo GET. Exclusivamente Sandbox merchant 15010.
+ */
+app.get("/sandbox-stock-movements-audit", authenticate, async (req, res) => {
+  const merchantId = String(process.env.LITHOS_MERCHANT_ID || "");
+
+  if (merchantId !== "15010") {
+    return res.status(403).json({
+      status: "blocked",
+      message: "Restricted to Sandbox merchant 15010."
+    });
+  }
+
+  const { fromDate, toDate, search, sort, order } = req.query;
+
+  const validDate = value =>
+    !value || /^\d{4}-\d{2}-\d{2}$/.test(value);
+
+  if (!validDate(fromDate) || !validDate(toDate)) {
+    return res.status(400).json({
+      status: "error",
+      message: "Dates must use YYYY-MM-DD."
+    });
+  }
+
+  if (fromDate && toDate && fromDate > toDate) {
+    return res.status(400).json({
+      status: "error",
+      message: "fromDate cannot be after toDate."
+    });
+  }
+
+  try {
+    const connection = await getValidAccessToken(merchantId);
+    const base = connection.apiBaseUrl.endsWith("/")
+      ? connection.apiBaseUrl
+      : `${connection.apiBaseUrl}/`;
+
+    async function readResource(resource) {
+      const rows = [];
+      let page = 1;
+      let reportedTotal = null;
+      const limit = 100;
+
+      while (page <= 100) {
+        const url = new URL(resource, base);
+        url.searchParams.set("page", String(page));
+        url.searchParams.set("limit", String(limit));
+
+        if (fromDate) url.searchParams.set("fromDate", fromDate);
+        if (toDate) url.searchParams.set("toDate", toDate);
+        if (search) url.searchParams.set("search", String(search));
+        if (sort) url.searchParams.set("sort", String(sort));
+        if (order) url.searchParams.set("order", String(order));
+
+        const response = await fetch(url, {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${connection.accessToken}`,
+            Accept: "application/json"
+          }
+        });
+
+        const body = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          return {
+            success: false,
+            http_status: response.status,
+            error: body.code || body.error || body.message ||
+              "Lithos API read failed",
+            rows_read: rows.length,
+            data: rows
+          };
+        }
+
+        const batch = Array.isArray(body.data) ? body.data : [];
+        rows.push(...batch);
+
+        if (body.meta && Number.isFinite(Number(body.meta.total))) {
+          reportedTotal = Number(body.meta.total);
+        }
+
+        if (!body.meta || batch.length === 0 ||
+            (reportedTotal !== null && rows.length >= reportedTotal) ||
+            batch.length < limit) {
+          break;
+        }
+
+        page++;
+      }
+
+      return {
+        success: true,
+        rows_read: rows.length,
+        reported_total: reportedTotal,
+        complete: reportedTotal === null || rows.length >= reportedTotal,
+        data: rows
+      };
+    }
+
+    const [adjustments, transfers] = await Promise.all([
+      readResource("stock-adjustments"),
+      readResource("stock-transfers")
+    ]);
+
+    res.json({
+      status: adjustments.success && transfers.success
+        ? "success" : "partial_success",
+      environment: "Sandbox",
+      merchant_id: merchantId,
+      read_only: true,
+      filters: { fromDate, toDate, search, sort, order },
+      adjustments,
+      transfers,
+      note: "GET requests only. No business records were modified."
+    });
+  } catch (error) {
+    console.error("Stock movements audit error:", error.message);
+    res.status(502).json({
+      status: "error",
+      message: "Could not run stock movements audit."
+    });
+  }
+});
   }
 
   try {
