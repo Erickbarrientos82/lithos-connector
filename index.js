@@ -973,6 +973,192 @@ app.get("/sandbox-catalogue-audit", authenticate, async (req, res) => {
     });
   }
 });
+/*
+ * Auditoría de reportes de ventas.
+ * Solo lectura. Exclusivamente Sandbox merchant 15010.
+ */
+app.get("/sandbox-sales-audit", authenticate, async (req, res) => {
+  const merchantId = String(process.env.LITHOS_MERCHANT_ID || "");
+
+  if (merchantId !== "15010") {
+    return res.status(403).json({
+      status: "blocked",
+      message: "Only Sandbox merchant 15010 is allowed."
+    });
+  }
+
+  const { from, to, storeId } = req.query;
+
+  const validDate = value =>
+    typeof value === "string" &&
+    /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+    !Number.isNaN(Date.parse(value + "T00:00:00Z"));
+
+  if (!validDate(from) || !validDate(to) || from > to) {
+    return res.status(400).json({
+      status: "error",
+      message: "Provide valid from and to dates (YYYY-MM-DD)."
+    });
+  }
+
+  if (storeId && !/^\d+$/.test(String(storeId))) {
+    return res.status(400).json({
+      status: "error",
+      message: "Invalid storeId."
+    });
+  }
+
+  const days =
+    (Date.parse(to + "T00:00:00Z") -
+     Date.parse(from + "T00:00:00Z")) / 86400000 + 1;
+
+  if (days > 31) {
+    return res.status(400).json({
+      status: "error",
+      message: "Maximum period for this audit is 31 days."
+    });
+  }
+
+  try {
+    const connection = await getValidAccessToken(merchantId);
+    const base = connection.apiBaseUrl.endsWith("/")
+      ? connection.apiBaseUrl
+      : `${connection.apiBaseUrl}/`;
+
+    async function readReport(name, paginated) {
+      const rows = [];
+      let page = 1;
+      let total = null;
+
+      while (page <= 100) {
+        const url = new URL(`reports/${name}`, base);
+
+        url.searchParams.set("from", from);
+        url.searchParams.set("to", to);
+
+        if (storeId) {
+          url.searchParams.set("storeId", String(storeId));
+        }
+
+        if (paginated) {
+          url.searchParams.set("page", String(page));
+          url.searchParams.set("limit", "100");
+        }
+
+        const response = await fetch(url, {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${connection.accessToken}`,
+            Accept: "application/json"
+          }
+        });
+
+        const body = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          return {
+            success: false,
+            http_status: response.status,
+            error: body.code || body.error || body.message ||
+              "Lithos API error",
+            data: rows
+          };
+        }
+
+        if (!paginated) {
+          return {
+            success: true,
+            data: body.data ?? body
+          };
+        }
+
+        const batch = Array.isArray(body.data) ? body.data : [];
+        rows.push(...batch);
+
+        if (body.meta && Number.isFinite(Number(body.meta.total))) {
+          total = Number(body.meta.total);
+        }
+
+        if (
+          !body.meta ||
+          batch.length === 0 ||
+          batch.length < 100 ||
+          (total !== null && rows.length >= total)
+        ) {
+          break;
+        }
+
+        page++;
+      }
+
+      return {
+        success: true,
+        rows_read: rows.length,
+        reported_total: total,
+        pagination_complete: total === null || rows.length >= total,
+        data: rows
+      };
+    }
+
+    const reports = [
+      ["business-summary", false],
+      ["items", true],
+      ["pay-types", true],
+      ["sales", true],
+      ["daily-sales", true]
+    ];
+
+    const results = await Promise.all(
+      reports.map(async ([name, paginated]) => {
+        try {
+          return [
+            name,
+            await readReport(name, paginated)
+          ];
+        } catch (error) {
+          return [
+            name,
+            {
+              success: false,
+              error: "Request failed."
+            }
+          ];
+        }
+      })
+    );
+
+    const checks = Object.fromEntries(results);
+    const succeeded = Object.values(checks)
+      .filter(result => result.success).length;
+
+    res.json({
+      status: succeeded === reports.length
+        ? "success"
+        : succeeded > 0
+          ? "partial_success"
+          : "error",
+
+      environment: "Sandbox",
+      merchant_id: merchantId,
+      store_id: storeId || null,
+      period: { from, to, days },
+      read_only: true,
+      reports_tested: reports.length,
+      reports_succeeded: succeeded,
+      note: "No records were created, updated or deleted.",
+      checks
+    });
+
+  } catch (error) {
+    console.error("Sandbox sales audit error:", error.message);
+
+    res.status(502).json({
+      status: "error",
+      environment: "Sandbox",
+      message: "Could not complete sales audit."
+    });
+  }
+});
 const PORT = process.env.PORT || 3000;
 
 async function startServer() {
