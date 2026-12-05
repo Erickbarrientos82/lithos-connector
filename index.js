@@ -775,6 +775,10 @@ app.get("/sandbox-full-audit", async (_req, res) => {
  * Diagnóstico de modificadores.
  * Solo lectura y exclusivamente Sandbox merchant 15010.
  */
+/*
+ * Consulta completa de un modificador y sus opciones.
+ * Solo lectura. Exclusivamente Sandbox merchant 15010.
+ */
 app.get("/sandbox-modifier-detail/:id", authenticate, async (req, res) => {
   const merchantId = String(process.env.LITHOS_MERCHANT_ID || "");
 
@@ -785,9 +789,9 @@ app.get("/sandbox-modifier-detail/:id", authenticate, async (req, res) => {
     });
   }
 
-  const modifierId = String(req.params.id);
+  const modifierId = String(req.params.id || "");
 
-  if (!/^\d+$/.test(modifierId)) {
+  if (!/^\d+$/.test(modifierId) || Number(modifierId) <= 0) {
     return res.status(400).json({
       status: "error",
       message: "Invalid modifier ID."
@@ -796,13 +800,12 @@ app.get("/sandbox-modifier-detail/:id", authenticate, async (req, res) => {
 
   try {
     const connection = await getValidAccessToken(merchantId);
+
     const base = connection.apiBaseUrl.endsWith("/")
       ? connection.apiBaseUrl
       : `${connection.apiBaseUrl}/`;
 
-    const url = new URL("modifiers", base);
-    url.searchParams.set("page", "1");
-    url.searchParams.set("limit", "100");
+    const url = new URL(`modifiers/${modifierId}/full`, base);
 
     const response = await fetch(url, {
       method: "GET",
@@ -815,33 +818,39 @@ app.get("/sandbox-modifier-detail/:id", authenticate, async (req, res) => {
     const body = await response.json().catch(() => ({}));
 
     if (!response.ok) {
-      return res.status(502).json({
+      return res.status(response.status).json({
         status: "error",
+        environment: "Sandbox",
+        merchant_id: merchantId,
+        modifier_id: Number(modifierId),
+        read_only: true,
         http_status: response.status,
-        message: "LithosPOS modifier query failed."
+        error: body.code || body.error || body.message ||
+          "LithosPOS modifier detail request failed."
       });
     }
 
-    const rows = Array.isArray(body.data) ? body.data : [];
-    const modifier = rows.find(
-      item => String(item.id ?? item.ID) === modifierId
-    );
+    const data = body.data ?? body;
 
     return res.json({
       status: "success",
       environment: "Sandbox",
       merchant_id: merchantId,
+      modifier_id: Number(modifierId),
       read_only: true,
-      modifier_id: modifierId,
-      found: Boolean(modifier),
-      data: modifier || null
+      options_count: Array.isArray(data.Options)
+        ? data.Options.length
+        : null,
+      data,
+      note: "Read-only query. No modifier data was changed."
     });
 
   } catch (error) {
-    console.error("Modifier diagnostic error:", error.message);
+    console.error("Modifier detail error:", error.message);
 
     return res.status(502).json({
       status: "error",
+      environment: "Sandbox",
       message: "Could not retrieve modifier details."
     });
   }
