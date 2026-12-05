@@ -1489,6 +1489,81 @@ app.get("/sandbox-supplier-purchases/:id", authenticate, async (req, res) => {
     });
   }
 });
+
+/*
+ * Detalle completo de menú.
+ * Solo lectura. Exclusivamente Sandbox merchant 15010.
+ */
+app.get("/sandbox-menu-detail/:id", authenticate, async (req, res) => {
+  const merchantId = String(process.env.LITHOS_MERCHANT_ID || "");
+
+  if (merchantId !== "15010") {
+    return res.status(403).json({
+      status: "blocked",
+      message: "Only Sandbox merchant 15010 is allowed."
+    });
+  }
+
+  const menuId = String(req.params.id || "");
+
+  if (!/^\d+$/.test(menuId) || Number(menuId) <= 0) {
+    return res.status(400).json({
+      status: "error",
+      message: "Invalid menu ID."
+    });
+  }
+
+  try {
+    const connection = await getValidAccessToken(merchantId);
+
+    const base = connection.apiBaseUrl.endsWith("/")
+      ? connection.apiBaseUrl
+      : `${connection.apiBaseUrl}/`;
+
+    const url = new URL(`menus/${menuId}/full`, base);
+
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${connection.accessToken}`,
+        Accept: "application/json"
+      }
+    });
+
+    const body = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      return res.status(response.status).json({
+        status: "error",
+        environment: "Sandbox",
+        merchant_id: merchantId,
+        menu_id: Number(menuId),
+        read_only: true,
+        http_status: response.status,
+        error: body.code || body.error || body.message || "Lithos API error"
+      });
+    }
+
+    return res.json({
+      status: "success",
+      environment: "Sandbox",
+      merchant_id: merchantId,
+      menu_id: Number(menuId),
+      read_only: true,
+      data: body.data ?? body,
+      note: "Read-only query. No menu data was changed."
+    });
+
+  } catch (error) {
+    console.error("Sandbox menu detail error:", error.message);
+
+    return res.status(502).json({
+      status: "error",
+      environment: "Sandbox",
+      message: "Could not retrieve menu details."
+    });
+  }
+});
 const PORT = process.env.PORT || 3000;
 
 async function startServer() {
