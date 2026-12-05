@@ -1105,7 +1105,7 @@ app.get("/sandbox-sales-audit", authenticate, async (req, res) => {
       ["items", true],
       ["pay-types", true],
       ["sales", true],
-      ["daily-sales", true]
+      ["daily-sales", false]
     ];
 
     const results = await Promise.all(
